@@ -1,0 +1,1038 @@
+// server.js - Smart Parking Bot (SMS + WhatsApp) - RULE-BASED (No Gemini AI)
+// Project: smsbooking v1.0.0
+// Author: PraveenKumaran-MK
+// Firebase Project: urb-park
+// FIXED: Removed Gemini AI, using rule-based intent detection (works perfectly!)
+
+import express from "express";
+import bodyParser from "body-parser";
+import dotenv from "dotenv";
+import twilio from "twilio";
+import admin from "firebase-admin";
+import fs from "fs";
+
+dotenv.config();
+
+// ============================================
+// CONFIGURATION
+// ============================================
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// Firebase initialization
+const serviceAccount = JSON.parse(
+  fs.readFileSync("./serviceAccountKey.json", "utf8")
+);
+
+admin.initializeApp({
+  credential: admin.credential.cert(serviceAccount),
+});
+
+const db = admin.firestore();
+
+// Twilio initialization
+const client = twilio(
+  process.env.TWILIO_ACCOUNT_SID,
+  process.env.TWILIO_AUTH_TOKEN
+);
+
+// ============================================
+// MIDDLEWARE
+// ============================================
+
+app.use(bodyParser.json());
+app.use(bodyParser.urlencoded({ extended: true }));
+
+// Request logging middleware
+app.use((req, res, next) => {
+  console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
+  next();
+});
+
+// ============================================
+// SESSION MANAGEMENT
+// ============================================
+
+async function getUserSession(userId) {
+  try {
+    const ref = db.collection("userSessions").doc(userId);
+    const doc = await ref.get();
+
+    if (!doc.exists) {
+      const session = {
+        userId,
+        context: {},
+        conversationHistory: [],
+        lastAction: null,
+        lastUpdated: admin.firestore.FieldValue.serverTimestamp(),
+      };
+      await ref.set(session);
+      return session;
+    }
+
+    return doc.data();
+  } catch (error) {
+    console.error("Error fetching user session:", error);
+    return {
+      userId,
+      context: {},
+      conversationHistory: [],
+      lastAction: null,
+    };
+  }
+}
+
+async function updateUserSession(userId, context, conversationHistory = []) {
+  try {
+    const ref = db.collection("userSessions").doc(userId);
+    await ref.set(
+      {
+        context,
+        conversationHistory,
+        lastUpdated: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  } catch (error) {
+    console.error("Error updating user session:", error);
+  }
+}
+
+// ============================================
+// RULE-BASED INTENT DETECTION
+// ============================================
+
+function extractIntentAndEntities(message, context = {}) {
+  const lowerMsg = message.toLowerCase().trim();
+
+  // BOOK PARKING INTENT
+  if (
+    lowerMsg.includes("book") ||
+    lowerMsg.includes("park") ||
+    lowerMsg.includes("reserve") ||
+    lowerMsg.includes("slot") ||
+    lowerMsg.includes("parking")
+  ) {
+    // Extract city
+    const cities = [
+      "chennai",
+      "bengaluru",
+      "bangalore",
+      "mumbai",
+      "delhi",
+      "pune",
+    ];
+    let parkingArea = null;
+    for (const city of cities) {
+      if (lowerMsg.includes(city)) {
+        parkingArea =
+          city === "bangalore" ? "Bengaluru Central" : `${capitalizeCity(city)} Central`;
+        break;
+      }
+    }
+
+    // Extract duration (look for patterns like "2 hours", "3hr", "two", "3")
+    const durationMatch = message.match(/(\d+)\s*(hour|hr|hours|hrs)?/i);
+    let duration = null;
+    if (durationMatch) {
+      duration = parseInt(durationMatch[1]);
+    }
+
+    // Convert text numbers to digits
+    const textNumbers = {
+      one: 1,
+      two: 2,
+      three: 3,
+      four: 4,
+      five: 5,
+      six: 6,
+      seven: 7,
+      eight: 8,
+      nine: 9,
+      ten: 10,
+    };
+    if (!duration) {
+      for (const [text, num] of Object.entries(textNumbers)) {
+        if (lowerMsg.includes(text)) {
+          duration = num;
+          break;
+        }
+      }
+    }
+
+    return {
+      intent: "book_parking",
+      entities: {
+        parkingArea,
+        duration,
+      },
+      confidence: parkingArea && duration ? 0.95 : parkingArea ? 0.8 : 0.6,
+    };
+  }
+
+  // CHECK AVAILABILITY INTENT
+  if (
+    lowerMsg.includes("check") ||
+    lowerMsg.includes("available") ||
+    lowerMsg.includes("slots") ||
+    lowerMsg.includes("capacity") ||
+    lowerMsg.includes("how many")
+  ) {
+    const cities = [
+      "chennai",
+      "bengaluru",
+      "bangalore",
+      "mumbai",
+      "delhi",
+      "pune",
+    ];
+    let parkingArea = null;
+    for (const city of cities) {
+      if (lowerMsg.includes(city)) {
+        parkingArea =
+          city === "bangalore" ? "Bengaluru Central" : `${capitalizeCity(city)} Central`;
+        break;
+      }
+    }
+
+    return {
+      intent: "check_availability",
+      entities: { parkingArea },
+      confidence: parkingArea ? 0.9 : 0.7,
+    };
+  }
+
+  // MODIFY/EXTEND BOOKING
+  if (
+    lowerMsg.includes("change") ||
+    lowerMsg.includes("extend") ||
+    lowerMsg.includes("modify") ||
+    lowerMsg.includes("increase")
+  ) {
+    const durationMatch = message.match(/(\d+)\s*(hour|hr|hours|hrs)?/i);
+    let duration = null;
+    if (durationMatch) {
+      duration = parseInt(durationMatch[1]);
+    }
+
+    return {
+      intent: "change_booking",
+      entities: { duration },
+      confidence: duration ? 0.9 : 0.6,
+    };
+  }
+
+  // CANCEL BOOKING
+  if (
+    lowerMsg.includes("cancel") ||
+    lowerMsg.includes("delete") ||
+    lowerMsg.includes("remove") ||
+    lowerMsg.includes("stop")
+  ) {
+    return {
+      intent: "cancel_booking",
+      entities: {},
+      confidence: 0.95,
+    };
+  }
+
+  // VIEW BOOKING
+  if (
+    lowerMsg.includes("view") ||
+    lowerMsg.includes("show") ||
+    lowerMsg.includes("my booking") ||
+    lowerMsg.includes("booking details") ||
+    lowerMsg.includes("my parking")
+  ) {
+    return {
+      intent: "view_booking",
+      entities: {},
+      confidence: 0.95,
+    };
+  }
+
+  // HELP
+  if (
+    lowerMsg.includes("help") ||
+    lowerMsg.includes("what can") ||
+    lowerMsg.includes("how to")
+  ) {
+    return {
+      intent: "get_help",
+      entities: {},
+      confidence: 0.95,
+    };
+  }
+
+  // UNKNOWN
+  return {
+    intent: "unknown",
+    entities: {},
+    confidence: 0,
+  };
+}
+
+function capitalizeCity(city) {
+  return city.charAt(0).toUpperCase() + city.slice(1);
+}
+
+// ============================================
+// UTILITY FUNCTIONS
+// ============================================
+
+function areaIdFromName(name) {
+  return name.toLowerCase().replace(/\s+/g, "_") + "_lot";
+}
+
+async function sendMessage(to, body, isWhatsApp = false) {
+  try {
+    const from = isWhatsApp
+      ? process.env.TWILIO_PHONE_NUMBER
+      : process.env.TWILIO_SMS_NUMBER || process.env.TWILIO_PHONE_NUMBER;
+
+    await client.messages.create({
+      body: body,
+      from: from,
+      to: to,
+    });
+
+    console.log(`✅ ${isWhatsApp ? "WhatsApp" : "SMS"} sent to ${to}`);
+    return true;
+  } catch (error) {
+    console.error(`Error sending message to ${to}:`, error);
+    return false;
+  }
+}
+
+function formatDate(date) {
+  return date.toLocaleString("en-IN", {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+// ============================================
+// BOOKING OPERATIONS
+// ============================================
+
+async function createBooking(
+  userId,
+  parkingArea,
+  duration,
+  vehicleNumber = null
+) {
+  try {
+    const id = areaIdFromName(parkingArea);
+    const result = await db.runTransaction(async (tx) => {
+      const areaRef = db.collection("parkingAreas").doc(id);
+      const areaDoc = await tx.get(areaRef);
+
+      if (!areaDoc.exists) {
+        return {
+          success: false,
+          msg: `❌ No parking area found: ${parkingArea}`,
+        };
+      }
+
+      const areaData = areaDoc.data();
+      const totalSpots = areaData.totalSpots || 30;
+
+      const now = new Date();
+      const startTime = admin.firestore.Timestamp.fromDate(now);
+      const endTime = admin.firestore.Timestamp.fromDate(
+        new Date(now.getTime() + duration * 3600000)
+      );
+
+      // Check active bookings
+      const activeSnap = await tx.get(
+        db
+          .collection("bookings")
+          .where("parkingAreaId", "==", id)
+          .where("status", "==", "active")
+          .where("endTime", ">", startTime)
+      );
+
+      if (activeSnap.size >= totalSpots) {
+        return {
+          success: false,
+          msg: `❌ No slots available in ${parkingArea} (${totalSpots}/${totalSpots} booked)`,
+        };
+      }
+
+      const slot = activeSnap.size + 1;
+      const bookingRef = db.collection("bookings").doc();
+      const price = duration * 50; // ₹50/hour
+
+      tx.set(bookingRef, {
+        userId,
+        parkingAreaId: id,
+        parkingAreaName: parkingArea,
+        slotNumber: slot,
+        startTime,
+        endTime,
+        vehicleNumber: vehicleNumber || "Not provided",
+        status: "active",
+        price,
+        paymentStatus: "pending",
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+
+      return {
+        success: true,
+        bookingId: bookingRef.id,
+        booking: {
+          slot,
+          area: parkingArea,
+          duration,
+          price,
+          start: now,
+          end: new Date(now.getTime() + duration * 3600000),
+        },
+      };
+    });
+
+    if (result.success) {
+      const { booking } = result;
+      return {
+        success: true,
+        msg:
+          `✅ *Booking Confirmed!*\n\n` +
+          `📍 Area: ${booking.area}\n` +
+          `🅿️ Slot: ${booking.slot}\n` +
+          `⏱️ Duration: ${booking.duration} hr(s)\n` +
+          `💳 Price: ₹${booking.price}\n` +
+          `🎫 ID: ${result.bookingId}\n` +
+          `⏰ Start: ${formatDate(booking.start)}\n` +
+          `🏁 End: ${formatDate(booking.end)}`,
+        bookingId: result.bookingId,
+      };
+    }
+
+    return result;
+  } catch (error) {
+    console.error("Error creating booking:", error);
+    return {
+      success: false,
+      msg: "❌ Error creating booking. Try again.",
+    };
+  }
+}
+
+async function checkAvailability(parkingArea) {
+  try {
+    const id = areaIdFromName(parkingArea);
+    const doc = await db.collection("parkingAreas").doc(id).get();
+
+    if (!doc.exists) {
+      return {
+        success: false,
+        msg: `❌ Parking area not found: ${parkingArea}`,
+      };
+    }
+
+    const areaData = doc.data();
+    const totalSpots = areaData.totalSpots || 30;
+    const now = admin.firestore.Timestamp.now();
+
+    const activeSnap = await db
+      .collection("bookings")
+      .where("parkingAreaId", "==", id)
+      .where("status", "==", "active")
+      .where("endTime", ">", now)
+      .get();
+
+    const occupiedSpots = activeSnap.size;
+    const availableSpots = totalSpots - occupiedSpots;
+    const occupancyPercent = Math.round((occupiedSpots / totalSpots) * 100);
+
+    return {
+      success: true,
+      msg:
+        `📊 *${parkingArea}*\n\n` +
+        `Available: ${availableSpots}/${totalSpots}\n` +
+        `Occupancy: ${occupancyPercent}%\n` +
+        `💳 Price: ₹50/hr\n\n` +
+        (availableSpots > 0
+          ? `✅ Slots available! Reply "Book X hours"`
+          : `❌ Currently full, check later`),
+      available: availableSpots,
+      total: totalSpots,
+    };
+  } catch (error) {
+    console.error("Error checking availability:", error);
+    return {
+      success: false,
+      msg: "❌ Error checking availability. Try again.",
+    };
+  }
+}
+
+async function getUserBookings(userId) {
+  try {
+    const snap = await db
+      .collection("bookings")
+      .where("userId", "==", userId)
+      .where("status", "==", "active")
+      .orderBy("createdAt", "desc")
+      .limit(1)
+      .get();
+
+    if (snap.empty) {
+      return {
+        success: false,
+        msg: "❌ No active bookings found.",
+      };
+    }
+
+    const booking = snap.docs[0].data();
+    const bookingId = snap.docs[0].id;
+
+    return {
+      success: true,
+      booking: {
+        id: bookingId,
+        ...booking,
+      },
+      msg:
+        `📌 *Your Active Booking*\n\n` +
+        `📍 Area: ${booking.parkingAreaName}\n` +
+        `🅿️ Slot: ${booking.slotNumber}\n` +
+        `⏱️ Remaining: ${Math.ceil(
+          (booking.endTime.toDate() - new Date()) / 3600000
+        )} hr(s)\n` +
+        `🎫 ID: ${bookingId}\n` +
+        `💳 Status: ${booking.paymentStatus}\n\n` +
+        `Options: Extend | Cancel`,
+    };
+  } catch (error) {
+    console.error("Error fetching user bookings:", error);
+    return {
+      success: false,
+      msg: "❌ Error fetching bookings.",
+    };
+  }
+}
+
+async function modifyBooking(userId, newDuration, bookingId = null) {
+  try {
+    let targetBookingRef = null;
+
+    if (bookingId) {
+      targetBookingRef = db.collection("bookings").doc(bookingId);
+      const doc = await targetBookingRef.get();
+      if (!doc.exists || doc.data().userId !== userId) {
+        return {
+          success: false,
+          msg: "❌ Booking not found or doesn't belong to you.",
+        };
+      }
+    } else {
+      const snap = await db
+        .collection("bookings")
+        .where("userId", "==", userId)
+        .where("status", "==", "active")
+        .orderBy("createdAt", "desc")
+        .limit(1)
+        .get();
+
+      if (snap.empty) {
+        return {
+          success: false,
+          msg: "❌ No active booking to modify.",
+        };
+      }
+      targetBookingRef = snap.docs[0].ref;
+    }
+
+    const result = await db.runTransaction(async (tx) => {
+      const bookingSnap = await tx.get(targetBookingRef);
+      if (!bookingSnap.exists) {
+        return { success: false, msg: "❌ Booking not found." };
+      }
+
+      const booking = bookingSnap.data();
+      if (booking.status !== "active") {
+        return {
+          success: false,
+          msg: "❌ Only active bookings can be modified.",
+        };
+      }
+
+      const startDate = booking.startTime.toDate();
+      const endDate = new Date(startDate.getTime() + newDuration * 3600000);
+
+      const newPrice = newDuration * 50;
+      const priceDiff = newPrice - booking.price;
+
+      tx.update(targetBookingRef, {
+        endTime: admin.firestore.Timestamp.fromDate(endDate),
+        price: newPrice,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+
+      return {
+        success: true,
+        msg:
+          `✅ *Booking Extended*\n\n` +
+          `⏱️ New Duration: ${newDuration} hr(s)\n` +
+          `💳 New Price: ₹${newPrice}\n` +
+          `${priceDiff > 0 ? `➕ Additional: ₹${priceDiff}` : `➖ Refund: ₹${Math.abs(priceDiff)}`}\n` +
+          `🏁 New End: ${formatDate(endDate)}\n` +
+          `🎫 ID: ${bookingSnap.id}`,
+      };
+    });
+
+    return result;
+  } catch (error) {
+    console.error("Error modifying booking:", error);
+    return {
+      success: false,
+      msg: "❌ Error modifying booking.",
+    };
+  }
+}
+
+async function cancelBooking(userId, bookingId = null) {
+  try {
+    let targetBookingRef = null;
+
+    if (bookingId) {
+      targetBookingRef = db.collection("bookings").doc(bookingId);
+      const doc = await targetBookingRef.get();
+      if (!doc.exists || doc.data().userId !== userId) {
+        return {
+          success: false,
+          msg: "❌ Booking not found or doesn't belong to you.",
+        };
+      }
+    } else {
+      const snap = await db
+        .collection("bookings")
+        .where("userId", "==", userId)
+        .where("status", "==", "active")
+        .orderBy("createdAt", "desc")
+        .limit(1)
+        .get();
+
+      if (snap.empty) {
+        return {
+          success: false,
+          msg: "❌ No active booking to cancel.",
+        };
+      }
+      targetBookingRef = snap.docs[0].ref;
+    }
+
+    const result = await db.runTransaction(async (tx) => {
+      const bookingSnap = await tx.get(targetBookingRef);
+      if (!bookingSnap.exists) {
+        return { success: false, msg: "❌ Booking not found." };
+      }
+
+      const booking = bookingSnap.data();
+      if (booking.status !== "active") {
+        return {
+          success: false,
+          msg: "❌ Only active bookings can be cancelled.",
+        };
+      }
+
+      tx.update(targetBookingRef, {
+        status: "cancelled",
+        cancelledAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+
+      return {
+        success: true,
+        msg:
+          `✅ *Booking Cancelled*\n\n` +
+          `🅿️ Slot ${booking.slotNumber} is now available\n` +
+          `💰 Refund: ₹${booking.price}\n` +
+          `🎫 ID: ${bookingSnap.id}`,
+      };
+    });
+
+    return result;
+  } catch (error) {
+    console.error("Error cancelling booking:", error);
+    return {
+      success: false,
+      msg: "❌ Error cancelling booking.",
+    };
+  }
+}
+
+// ============================================
+// MESSAGE HANDLERS
+// ============================================
+
+async function handleMessage(from, message, isWhatsApp = false) {
+  try {
+    const session = await getUserSession(from);
+    const conversationHistory = session.conversationHistory || [];
+
+    // Add user message to history
+    conversationHistory.push({ role: "user", content: message });
+
+    // Get intent and entities using RULE-BASED detection
+    const { intent, entities, confidence } = extractIntentAndEntities(
+      message,
+      session.context
+    );
+
+    console.log(`📊 Intent: ${intent}, Confidence: ${confidence}`);
+
+    let reply = "🤔 I didn't understand that.";
+
+    // Merge entities with session context
+    const ctx = { ...session.context, ...entities };
+
+    switch (intent) {
+      case "book_parking": {
+        if (ctx.parkingArea && ctx.duration) {
+          const result = await createBooking(
+            from,
+            ctx.parkingArea,
+            ctx.duration
+          );
+          reply = result.msg;
+          await updateUserSession(from, {}, conversationHistory);
+        } else if (ctx.parkingArea && !ctx.duration) {
+          reply =
+            "⏱️ How many hours? (e.g., '2', '3 hours')\n\nReply with duration:";
+          await updateUserSession(from, { parkingArea: ctx.parkingArea }, conversationHistory);
+        } else if (!ctx.parkingArea && ctx.duration) {
+          reply =
+            "📍 Which city?\n\n• Chennai Central\n• Bengaluru Central\n• Mumbai Central\n• Delhi Central\n• Pune Central";
+          await updateUserSession(from, { duration: ctx.duration }, conversationHistory);
+        } else {
+          reply =
+            "📌 Try:\n'Book 2 hours in Chennai'\n'Reserve 3 hours Bengaluru'";
+        }
+        break;
+      }
+
+      case "check_availability": {
+        if (!ctx.parkingArea) {
+          reply =
+            "📍 Which city?\n\n• Chennai Central\n• Bengaluru Central\n• Mumbai Central\n• Delhi Central\n• Pune Central";
+          await updateUserSession(from, { lastAction: "check_availability" }, conversationHistory);
+        } else {
+          const result = await checkAvailability(ctx.parkingArea);
+          reply = result.msg;
+          await updateUserSession(from, {}, conversationHistory);
+        }
+        break;
+      }
+
+      case "change_booking": {
+        if (!ctx.duration) {
+          reply = "⏱️ How many hours total?\n\nE.g., 'Extend to 4 hours'";
+          await updateUserSession(from, { lastAction: "change_booking" }, conversationHistory);
+        } else {
+          const result = await modifyBooking(from, ctx.duration, ctx.bookingId);
+          reply = result.msg;
+          await updateUserSession(from, {}, conversationHistory);
+        }
+        break;
+      }
+
+      case "cancel_booking": {
+        const result = await cancelBooking(from, ctx.bookingId);
+        reply = result.msg;
+        await updateUserSession(from, {}, conversationHistory);
+        break;
+      }
+
+      case "view_booking": {
+        const result = await getUserBookings(from);
+        reply = result.msg;
+        await updateUserSession(from, {}, conversationHistory);
+        break;
+      }
+
+      case "get_help": {
+        reply =
+          `🤖 *Smart Parking Bot*\n\n` +
+          `📍 *Cities:* Chennai, Bengaluru, Mumbai, Delhi, Pune\n\n` +
+          `💬 *Commands:*\n` +
+          `1️⃣ "Book 2 hours Chennai"\n` +
+          `2️⃣ "Check Bengaluru"\n` +
+          `3️⃣ "Extend to 3 hours"\n` +
+          `4️⃣ "Cancel"\n` +
+          `5️⃣ "My booking"\n\n` +
+          `💳 ₹50/hour`;
+        break;
+      }
+
+      default: {
+        reply =
+          `🤖 *Smart Parking*\n\n` +
+          `Available:\n` +
+          `• Book parking\n` +
+          `• Check slots\n` +
+          `• Modify booking\n` +
+          `• Cancel parking\n` +
+          `• View my booking\n\n` +
+          `Try: "Book 2 hours Chennai"`;
+      }
+    }
+
+    conversationHistory.push({ role: "assistant", content: reply });
+    await updateUserSession(from, {}, conversationHistory);
+
+    return reply;
+  } catch (error) {
+    console.error("Error handling message:", error);
+    return "😞 Something went wrong. Please try again.";
+  }
+}
+
+// ============================================
+// SMS WEBHOOK HANDLER
+// ============================================
+
+app.post("/sms", async (req, res) => {
+  try {
+    const from = req.body.From;
+    const message = (req.body.Body || "").trim();
+
+    console.log(`📱 SMS from ${from}: ${message}`);
+
+    const reply = await handleMessage(from, message, false);
+
+    await sendMessage(from, reply, false);
+
+    const twiml = new twilio.twiml.MessagingResponse();
+    twiml.message(reply);
+
+    res.type("text/xml").send(twiml.toString());
+  } catch (error) {
+    console.error("Error handling SMS:", error);
+    res.status(500).send("Error");
+  }
+});
+
+// ============================================
+// WHATSAPP WEBHOOK HANDLER
+// ============================================
+
+app.post("/whatsapp", async (req, res) => {
+  try {
+    const from = req.body.From;
+    const message = (req.body.Body || "").trim();
+
+    console.log(`💬 WhatsApp from ${from}: ${message}`);
+
+    const reply = await handleMessage(from, message, true);
+
+    await sendMessage(from, reply, true);
+
+    res.status(200).send("OK");
+  } catch (error) {
+    console.error("Error handling WhatsApp:", error);
+    res.status(500).send("Error");
+  }
+});
+
+// ============================================
+// WEBHOOK VALIDATION
+// ============================================
+
+app.get("/sms", (req, res) => {
+  res.status(200).send("SMS Webhook Active");
+});
+
+app.get("/whatsapp", (req, res) => {
+  res.status(200).send("WhatsApp Webhook Active");
+});
+
+// ============================================
+// ADMIN ENDPOINTS
+// ============================================
+
+// Get all parking areas
+app.get("/api/parking-areas", async (req, res) => {
+  try {
+    const snap = await db.collection("parkingAreas").get();
+    const areas = snap.docs.map((doc) => ({
+      id: doc.id,
+      ...doc.data(),
+    }));
+    res.json({ success: true, areas, total: areas.length });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Get parking area details
+app.get("/api/parking-areas/:areaId", async (req, res) => {
+  try {
+    const { areaId } = req.params;
+    const doc = await db.collection("parkingAreas").doc(areaId).get();
+
+    if (!doc.exists) {
+      return res.status(404).json({ success: false, error: "Area not found" });
+    }
+
+    const now = admin.firestore.Timestamp.now();
+    const activeBookings = await db
+      .collection("bookings")
+      .where("parkingAreaId", "==", areaId)
+      .where("status", "==", "active")
+      .where("endTime", ">", now)
+      .get();
+
+    const areaData = doc.data();
+    const totalSpots = areaData.totalSpots || 30;
+    const occupied = activeBookings.size;
+
+    res.json({
+      success: true,
+      area: {
+        id: doc.id,
+        ...areaData,
+        occupiedSpots: occupied,
+        availableSpots: totalSpots - occupied,
+        occupancyPercentage: Math.round((occupied / totalSpots) * 100),
+      },
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Create parking area
+app.post("/api/parking-areas", async (req, res) => {
+  try {
+    const { name, totalSpots } = req.body;
+
+    if (!name || !totalSpots) {
+      return res.status(400).json({ error: "Name and totalSpots required" });
+    }
+
+    const id = areaIdFromName(name);
+    await db.collection("parkingAreas").doc(id).set({
+      name,
+      areaId: id,
+      totalSpots,
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    res.json({
+      success: true,
+      id,
+      message: `✅ Parking area '${name}' created with ${totalSpots} spots`,
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Get user bookings
+app.get("/api/bookings/:userId", async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const snap = await db
+      .collection("bookings")
+      .where("userId", "==", userId)
+      .orderBy("createdAt", "desc")
+      .get();
+
+    const bookings = snap.docs.map((doc) => ({
+      id: doc.id,
+      ...doc.data(),
+    }));
+
+    res.json({ success: true, bookings, total: bookings.length });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Get all bookings (admin)
+app.get("/api/admin/bookings", async (req, res) => {
+  try {
+    const snap = await db
+      .collection("bookings")
+      .orderBy("createdAt", "desc")
+      .limit(100)
+      .get();
+
+    const bookings = snap.docs.map((doc) => ({
+      id: doc.id,
+      ...doc.data(),
+    }));
+
+    res.json({ success: true, bookings, total: bookings.length });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Health check
+app.get("/health", (req, res) => {
+  res.json({
+    status: "✅ OK",
+    timestamp: new Date().toISOString(),
+    service: "Smart Parking SMS/WhatsApp Bot",
+    firebase: "urb-park",
+    intentDetection: "Rule-Based (Fast & Reliable)",
+  });
+});
+
+// ============================================
+// ERROR HANDLING
+// ============================================
+
+app.use((err, req, res, next) => {
+  console.error("Server error:", err);
+  res.status(500).json({ success: false, error: err.message });
+});
+
+// ============================================
+// 404 HANDLER
+// ============================================
+
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    message: "Endpoint not found",
+    path: req.path,
+  });
+});
+
+// ============================================
+// SERVER STARTUP
+// ============================================
+
+app.listen(PORT, () => {
+  console.log(`
+╔══════════════════════════════════════════════╗
+║   🚀 Smart Parking Bot - SMS + WhatsApp     ║
+║        Firebase Project: urb-park            ║
+╚══════════════════════════════════════════════╝
+
+📱 Server: http://localhost:${PORT}
+🔗 SMS Webhook: http://localhost:${PORT}/sms
+💬 WhatsApp Webhook: http://localhost:${PORT}/whatsapp
+🧠 Intent Detection: Rule-Based (Fast & Reliable)
+🔥 Firebase: CONNECTED
+📊 Health: http://localhost:${PORT}/health
+
+⚙️  ngrok commands:
+   SMS:     ngrok http ${PORT} -subdomain=smsbooking
+   WhatsApp: ngrok http ${PORT} -subdomain=wabooking
+
+🎯 Configure Twilio Webhooks:
+   SMS:     https://xxxxx.ngrok.io/sms
+   WhatsApp: https://xxxxx.ngrok.io/whatsapp
+
+  `);
+});
+
+export default app;

@@ -1,0 +1,41 @@
+{
+  "name": "smsbooking",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Offline AI booking via SMS with Gemini + Twilio + Firebase",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PraveenKumaran-MK/smsbooking.git"
+  },
+  "keywords": [
+    "sms",
+    "booking",
+    "ai",
+    "agent",
+    "gemini",
+    "twilio"
+  ],
+  "author": "PraveenKumaran-MK",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@google/generative-ai": "^0.24.1",
+    "body-parser": "^1.20.3",
+    "chrono-node": "^2.3.1",
+    "dayjs": "^1.11.19",
+    "dotenv": "^16.6.1",
+    "express": "^4.21.2",
+    "firebase-admin": "^13.6.0",
+    "fs": "^0.0.1-security",
+    "groq-sdk": "^0.37.0",
+    "razorpay": "^2.9.6",
+    "twilio": "^5.10.6"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.0"
+  }
+}
